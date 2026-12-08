@@ -33,7 +33,45 @@ M4 Pro（主节点）+ M6（子节点）已按本工程跑通分布式推理：*
 - **M4 单机放不下该模型**：Metal 默认只能用约 2/3 统一内存（24GB 机器约 16GB），实测报 `Insufficient Memory`，只有分布式能跑。
 - 分布式比单机慢（每个 token 要经 Thunderbolt 往返）：它的价值是**放得下更大的模型**，不是更快。M4 单机跑 8B 级模型实测约 44 tok/s。
 - 推理型模型会先输出 `reasoning_content`，`max_tokens` 设太小时 `content` 为空，这是模型行为。
-- 尚未做：Thunderbolt 带宽/RDMA 调优、长时间稳定性、`--tensor-split` 调参。
+- 已按模型实测双机分配比例并记录到 `data/tuning.sqlite`。Thunderbolt 带宽/RDMA 调优与长时间稳定性仍待验证。
+
+## 已部署双机：选模型与切换 Claude Code
+
+首次部署请先完成下文的「从零打通 M4 与 M6」。已部署的机器可按下表选择模型。配置模板位于当前 M4 用户的 `~/.claude/`，属于本机文件。
+
+| 模型与操作手册 | M4 上的 Claude Code 配置模板 | 使用时留意 |
+|---|---|---|
+| [Flint Q4_K_M](docs/07-Flint双机启动与调优.md) | `setting_flint.json` | M6 worker 端口 50052，模型 ID 为完整 GGUF 路径 |
+| [Qwen4 35B A3B](docs/08-Qwen4双机启动与调优.md) | `setting_qwen4-35b-a3b.json` | 两端使用独立构建，先启动 M6 的 50153 worker |
+| [Gemma 4 31B IT Q4_0](docs/09-Gemma4-31B双机启动与调优.md) | `setting_gemma-4-31b-it-q4-0.json` | 短提示吞吐与已验证的 Claude Code 长请求各有对应配置 |
+| [Gemma 4 31B Q8_0](docs/10-Gemma4-31B-Q8_0双机启动与调优.md) | `setting_gemma-4-31b-q8-0.json` | 短请求通过；Claude Code 长请求实测发生 RPC 断连 |
+| [TranslateGemma 27B](docs/11-TranslateGemma-27B双机启动与调优.md) | `setting_translategemma-27b-q4-k-m.json` | 翻译请注明源语言与目标语言；手册附已验证的专用提示 |
+
+**先切换后端。** 以 Gemma IT Q4_0 为例，在 M4 工程根目录运行以下命令。确认 M6 的 50052 worker 已启动。停止 master 会中断当前请求；若原模型在前台运行，直接在原终端按 Ctrl-C。
+
+```bash
+scripts/master/run-tuned.sh                                  # 列出可启动的文本模型
+scripts/master/run-tuned.sh --dry-run gemma-4-31b-it-q4-0    # 查看默认推荐参数
+scripts/master/master.sh stop
+scripts/master/run-tuned.sh --profile claude-code gemma-4-31b-it-q4-0
+```
+
+**再连接客户端。** 保持模型终端开启。在 M4 的另一个终端等待就绪，确认模型 ID 为 `gemma-4-31b-it-q4-0`，然后用对应模板启动 Claude Code。
+
+```bash
+curl -fsS --retry 100 --retry-delay 3 --retry-connrefused http://127.0.0.1:8083/health
+curl -fsS http://127.0.0.1:8083/v1/models
+claude --settings ~/.claude/setting_gemma-4-31b-it-q4-0.json
+```
+
+如果希望后续 CLI 或 VS Code 新会话都使用该模型，可执行 `cp ~/.claude/setting_gemma-4-31b-it-q4-0.json ~/.claude/settings.json`。复制会覆盖当前用户配置，请先保存需要保留的本机修改。客户端选择模型后，8083 上的权重仍由 M4 启动命令决定。[Claude Code 配置说明](https://code.claude.com/docs/en/settings)
+
+**查询调优依据。** 默认推荐和按用途保存的推荐均引用具体 run ID。`show` 默认略去 worker 未启动且没有性能指标的记录，加 `--include-infra` 可查看完整历史。
+
+```bash
+python3 scripts/tuning/tuning_db.py show --repo ggml-org/gemma-4-31B-it-GGUF --file gemma-4-31B-it-Q4_0.gguf
+python3 scripts/tuning/tuning_db.py env --repo ggml-org/gemma-4-31B-it-GGUF --file gemma-4-31B-it-Q4_0.gguf --profile claude-code
+```
 
 ## ⚠️ 硬件和安全
 
@@ -134,7 +172,7 @@ cp config/cluster.env.example config/cluster.env && nano config/cluster.env
 
 首次部署时，先分别运行 M6 的 `scripts/worker/worker.sh setup` 和 M4 Pro 的 `scripts/master/master.sh setup`。以下命令均从各自的工程根目录执行。
 
-**先在 M6 启动 RPC worker**。所有模型共用这个服务，M6 只需配置桥接地址和 RPC 端口，模型文件放在 M4 Pro。
+**先在 M6 启动 RPC worker**。常规模型共用这个服务，Qwen4 使用上表所列的独立 worker。M6 只需配置桥接地址和 RPC 端口，模型文件放在 M4 Pro。
 
 ```bash
 scripts/worker/worker.sh start
@@ -159,7 +197,7 @@ curl -fsS http://127.0.0.1:8083/health
 
 核对两端打印的 llama.cpp commit。大模型加载需要时间，等 `/health` 返回 `status: ok` 后再发送请求。8083 是默认主节点 API 端口。查看日志分别运行 `scripts/master/master.sh logs` 和 `scripts/worker/worker.sh logs`。
 
-**换模型或停止**：先在 M4 Pro 运行 `scripts/master/master.sh stop`。换文本生成模型时，只需修改主节点的仓库和文件名，再启动 master，M6 worker 可以继续运行。整套关停时，最后在 M6 运行 `scripts/worker/worker.sh stop`。如果 worker 重启，也要重启 master 以重新建立 RPC 连接。
+**换模型或停止**：先在 M4 Pro 运行 `scripts/master/master.sh stop`。切换共用同一构建的文本模型时，按目标模型手册更新仓库、文件名和推理参数，再启动 master。整套关停时，最后在 M6 运行 `scripts/worker/worker.sh stop`。如果 worker 重启，也要重启 master 以重新建立 RPC 连接。
 
 ### 单机启动（仅 M4，不需要 M6）
 
@@ -198,7 +236,7 @@ curl -fsS http://127.0.0.1:8083/v1/models
 
 ### 各模型的启动参数怎么选
 
-文本生成模型共用上述流程。本轮统一使用 `-ngl 99 -c 4096`，由 llama.cpp 分配负载。这个配置是比较各模型的起点；最佳上下文长度和两机分配比例还需用目标任务分别测量。35B-A3B MTP Q8_0 在此配置下出现 M6 内存不足。
+早期逐模型启停测试统一使用 `-ngl 99 -c 4096`，由 llama.cpp 分配负载。这个配置是比较各模型的起点；当前按模型实测的参数见上方五篇操作手册。35B-A3B MTP Q8_0 在此配置下出现 M6 内存不足。
 
 两个文本嵌入模型在实测时额外使用了 `--embedding`。当前 `master.sh start` 使用文本生成参数。要复现实测，在主节点配置里选好嵌入模型，停止现有 master，保持 M6 worker 运行，再在 M4 Pro 前台执行：
 
@@ -300,12 +338,13 @@ scripts/download-model.sh verify OWNER/REPO MODEL.gguf
 
 ```
 scripts/
-  master/   主节点专用：master.sh（setup/start/stop/status/logs）、run-distributed.sh
+  master/   主节点专用：master.sh（setup/start/stop/status/logs）、run-distributed.sh、run-tuned.sh
   worker/   子节点专用：worker.sh（setup/start/stop/status/logs）、run-rpc.sh
   common/   两边共用：common.sh（读取 config/cluster.env）、bootstrap.sh（安装与编译）
+  tuning/   调优基准与 SQLite 推荐配置查询
   legacy/   旧的 SSH 一键切换、独立模式脚本、model-manager.sh（可选，暂不维护）
   download-*.sh / setup-download.sh / hf_download.py   模型下载（两边共用）
-docs/       01 总体方案 · 02 M4 部署 · 03 M6 部署 · 04 模型下载与镜像切换
+docs/       01 总体方案 · 02 M4 部署 · 03 M6 部署 · 04 模型下载 · 05–06 实测与知识库 · 07–11 模型操作手册
 config/     cluster.env.example（模板）；cluster.env 为本机私有配置，不入库
 tests/      下载器核心逻辑单元测试：python3 -I -m unittest discover -s tests
 ```
